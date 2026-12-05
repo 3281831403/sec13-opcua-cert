@@ -79,28 +79,21 @@ def normalize_appuri(text):
     parts = body.split(":")
     if len(parts) not in (4, 5):
         raise ValueError(ERROR)
-    scheme, host, vendor, product = parts[0], parts[1], parts[2], parts[3]
+    scheme, host, vendor, product = parts[0], parts[1].lower(), parts[2], parts[3]
     if scheme.lower() != "urn":
         raise ValueError(ERROR)
-    # the host label is used as written
+    # The host is folded to lower case before the hostname rules are applied.
     if not HOST_PATTERN.fullmatch(host):
         raise ValueError(ERROR)
     if not COMPONENT_PATTERN.fullmatch(vendor) or not COMPONENT_PATTERN.fullmatch(product):
         raise ValueError(ERROR)
     instance = ""
     if len(parts) == 5:
-        if not parts[4].isdigit() or not 1 <= len(parts[4]) <= 4:
+        if not re.fullmatch(r"[0-9]{1,4}", parts[4]):
             raise ValueError(ERROR)
         instance = parts[4]
     tail = ":" + instance if instance else ""
-    return "%s:%s:%s:%s%s" % (parts[0], host, vendor, product, tail)
-
-
-def _fold_uri(uri):
-    parts = uri.split(":")
-    if len(parts) < 4:
-        return uri
-    return "urn:" + parts[1].lower() + ":" + ":".join(parts[2:])
+    return "urn:%s:%s:%s%s" % (host, vendor, product, tail)
 
 
 def parse_certificate(text):
@@ -115,16 +108,16 @@ def parse_certificate(text):
     if not NAME_PATTERN.fullmatch(subject) or not NAME_PATTERN.fullmatch(issuer):
         raise ValueError(ERROR)
     folded_uri = normalize_appuri(appuri)
-    rights = tuple(item for item in usage.split("+") if item)
+    rights = tuple(usage.split("+"))
     if not rights or len(set(rights)) != len(rights):
         raise ValueError(ERROR)
     if any(item not in USAGES for item in rights):
         raise ValueError(ERROR)
     names = tuple(_text(item, 120) for item in sans.split(","))
-    folded = [normalize_appuri(item) for item in names]
-    if not folded:
+    folded_sans = tuple(normalize_appuri(item) for item in names)
+    if len(folded_sans) > MAX_SANS:
         raise ValueError(ERROR)
-    if len(folded) > MAX_SANS:
+    if len(set(folded_sans)) != len(folded_sans):
         raise ValueError(ERROR)
     return {
         "der": der,
@@ -134,25 +127,29 @@ def parse_certificate(text):
         "usage": rights,
         "start": _utc(start),
         "end": _utc(end),
-        "sans": names,
+        "sans": folded_sans,
     }
 
 
 def build_thumbprint(der):
-    """Hash the encoded certificate into its thumbprint."""
+    """Hash the encoded certificate into its 160-bit thumbprint."""
     body = _hex(der, MAX_DER)
     if len(body) % 2 or len(body) < 16:
         raise ValueError(ERROR)
-    return hashlib.sha256(bytes.fromhex(body)).hexdigest()
+    return hashlib.sha1(bytes.fromhex(body)).hexdigest()
 
 
 def check_application_uri(cert):
-    """Bind the application URI to one subject alternative name."""
+    """Bind the canonical application URI to a matching SAN."""
     result = {"state": "rejected", "reason": ""}
     if not isinstance(cert, dict):
         raise ValueError(ERROR)
-    wanted = _fold_uri(cert["appuri"])
-    if not any(name == cert["appuri"] for name in cert["sans"]):
+    try:
+        wanted = normalize_appuri(cert["appuri"])
+        sans = [normalize_appuri(name) for name in cert["sans"]]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(ERROR) from exc
+    if wanted not in sans:
         result["reason"] = "application_uri_missing"
         return result
     result["state"] = "ok"
@@ -171,7 +168,7 @@ def validate_chain(chain, anchors, now):
         if not isinstance(item, dict):
             raise ValueError(ERROR)
     for left, right in zip(chain, chain[1:]):
-        if left["subject"] != right["issuer"]:
+        if left["issuer"] != right["subject"]:
             result["reason"] = "chain_broken"
             return result
     if chain[-1]["issuer"] not in anchors:
@@ -182,11 +179,11 @@ def validate_chain(chain, anchors, now):
         if moment < item["start"]:
             result["reason"] = "not_yet_valid"
             return result
-        if moment > item["end"]:
+        if moment >= item["end"]:
             result["reason"] = "expired"
             return result
     leaf = chain[0]
-    if not leaf["usage"]:
+    if "digitalSignature" not in leaf["usage"]:
         result["reason"] = "missing_usage"
         return result
     result.update(state="ok", leaf=dict(leaf))
@@ -200,7 +197,7 @@ def evaluate_trust(thumbprint, trust_list):
     body = _hex(thumbprint, 64)
     if len(body) != 40:
         raise ValueError(ERROR)
-    if body in trust_list["rejected"] and body not in trust_list["trusted"]:
+    if body in trust_list["rejected"]:
         return {"state": "rejected", "reason": "explicitly_rejected"}
     if body not in trust_list["trusted"]:
         return {"state": "rejected", "reason": "unknown_issuer"}
@@ -211,7 +208,9 @@ def _reject(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    # The stage table keeps every stage walked up to and including the stage
+    # where the review stopped.
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     result["subject"] = ""
     result["appuri"] = ""
     result["thumbprint"] = ""
